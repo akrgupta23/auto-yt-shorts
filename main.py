@@ -8,6 +8,7 @@ from pathlib import Path
 
 import requests
 from google import genai
+from google.genai import types
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -43,9 +44,18 @@ VOICE_OPTIONS = [
     "hugh_32",
 ]
 
+# Best Gemini models first, with automatic fallback on 503 / rate limits / 404
+GEMINI_MODELS_PRIORITY = (
+    "gemini-3.8-pro",
+    "gemini-3.8-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+)
+
 
 # ---------------------------------------------------------------------------
-# Helpers: Telegram & History
+# Helpers: Telegram, History & Media Probing
 # ---------------------------------------------------------------------------
 def tg_notify(message: str) -> None:
     token = os.environ.get("TG_BOT_TOKEN")
@@ -97,7 +107,7 @@ def get_audio_duration(path: str) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Script Generation (Gemini)
+# Step 1: Script Generation (Gemini with priority fallback)
 # ---------------------------------------------------------------------------
 def generate_script(niche: str, recent_titles: list[str]) -> dict:
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -115,7 +125,7 @@ Rules:
 - Narration length: 110 to 145 words (about 45-55 seconds spoken).
 - Keep language vivid, suspenseful, and conversational. No stage directions, no emojis in narration.
 - Provide exactly 4 distinct visual scenes matching the story beats, with cinematic vertical 9:16 image prompts (no text inside images).
-- Return ONLY valid JSON (no markdown fences) with this exact schema:
+- Return ONLY valid JSON with this exact schema:
 {{
   "title": "Catchy Title Under 70 Chars #Shorts",
   "description": "Short engaging description with 3-5 relevant hashtags including #Shorts",
@@ -130,18 +140,41 @@ Rules:
 }}
 """
 
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-    )
-    raw = response.text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```", 2)[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-        raw = raw.strip()
+    response = None
+    last_err = None
+    for model_name in GEMINI_MODELS_PRIORITY:
+        for attempt in range(1, 3):
+            try:
+                print(f"Trying Gemini model: {model_name} (attempt {attempt})...")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                    ),
+                )
+                print(f"Script generated using: {model_name}")
+                break
+            except Exception as e:
+                last_err = e
+                print(f"Gemini {model_name} attempt {attempt} failed: {e}")
+                time.sleep(3 * attempt)
+        if response is not None:
+            break
 
-    data = json.loads(raw)
+    if response is None or not response.text:
+        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+
+    raw = response.text.strip()
+    start_idx = raw.find("{")
+    end_idx = raw.rfind("}")
+    if start_idx == -1 or end_idx == -1:
+        raise ValueError(f"Gemini did not return valid JSON:\n{raw[:300]}")
+
+    data = json.loads(raw[start_idx : end_idx + 1])
+    if not data.get("scenes"):
+        raise ValueError("Gemini JSON is missing 'scenes'.")
+
     data["niche"] = niche
     data["voice"] = random.choice(VOICE_OPTIONS)
     return data
@@ -166,22 +199,34 @@ def download_images(scenes: list[dict], out_dir: Path = IMAGES_DIR) -> list[str]
         prompt = scene.get("image_prompt", "") if isinstance(scene, dict) else str(scene)
         out_path = str(out_dir / f"scene_{i + 1}.jpg")
 
-        resp = requests.post(
-            url,
-            headers=headers,
-            json={
-                "prompt": f"{prompt}, vertical 9:16 portrait composition, cinematic lighting, ultra detailed, no text",
-                "steps": 4,
-            },
-            timeout=60,
-        )
-        resp.raise_for_status()
+        last_err = None
+        for attempt in range(1, 3):
+            try:
+                resp = requests.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "prompt": f"{prompt}, vertical 9:16 portrait composition, cinematic lighting, ultra detailed, no text",
+                        "steps": 4,
+                    },
+                    timeout=60,
+                )
+                resp.raise_for_status()
+                img_b64 = resp.json()["result"]["image"]
+                with open(out_path, "wb") as f:
+                    f.write(base64.b64decode(img_b64))
+                paths.append(out_path)
+                print(f"Downloaded image {i + 1}/{len(scenes)}")
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                print(f"Cloudflare image {i + 1} attempt {attempt} failed: {e}")
+                time.sleep(3 * attempt)
 
-        img_b64 = resp.json()["result"]["image"]
-        with open(out_path, "wb") as f:
-            f.write(base64.b64decode(img_b64))
-        paths.append(out_path)
-        print(f"Downloaded image {i + 1}/{len(scenes)}")
+        if last_err is not None:
+            raise RuntimeError(f"Failed to generate image {i + 1}: {last_err}")
+
         time.sleep(1)
 
     return paths
@@ -220,7 +265,7 @@ def make_audio_and_srt(
         f.write(base64.b64decode(data["audio_data"]))
 
     def fmt_time(ms: float) -> str:
-        total_sec, rem_ms = divmod(int(ms), 1000)
+        total_sec, rem_ms = divmod(max(0, int(ms)), 1000)
         h, rem = divmod(total_sec, 3600)
         m, s = divmod(rem, 60)
         return f"{h:02d}:{m:02d}:{s:02d},{rem_ms:03d}"
@@ -251,7 +296,7 @@ def make_audio_and_srt(
 
 
 # ---------------------------------------------------------------------------
-# Step 4: Render Vertical Video (FFmpeg zoompan + SFX/music + safe captions)
+# Step 4: Render Vertical Video (FFmpeg centered zoompan + SFX + captions)
 # ---------------------------------------------------------------------------
 def build_video(
     image_paths: list[str],
@@ -264,7 +309,7 @@ def build_video(
     scene_dur = duration / len(image_paths)
     frames_per_scene = max(1, int(round(scene_dur * fps)))
 
-    # 1. Create individual zoompan clips and concat them
+    # 1. Create individual centered zoompan clips and concat them
     clip_paths: list[str] = []
     for idx, img in enumerate(image_paths):
         clip_path = f"clip_{idx + 1}.mp4"
@@ -282,7 +327,8 @@ def build_video(
             (
                 f"scale=1080:1920:force_original_aspect_ratio=increase,"
                 f"crop=1080:1920,"
-                f"zoompan=z='{zoom_expr}':d={frames_per_scene}:s=1080x1920:fps={fps},"
+                f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={frames_per_scene}:s=1080x1920:fps={fps},"
                 f"format=yuv420p"
             ),
             "-t",
