@@ -118,29 +118,68 @@ def generate_script():
 
 
 # --- 2. Download Vertical AI Images with Retry Logic ---
-def download_images(scenes, max_retries=3):
+def download_images(scenes, out_dir="images", max_retries=3):
+    import os
+    import time
+    import shutil
+    import urllib.parse
+    import requests
+
+    os.makedirs(out_dir, exist_ok=True)
     paths = []
+
     for i, scene in enumerate(scenes):
-        encoded = urllib.parse.quote(scene)
-        url = f"https://image.pollinations.ai/prompt/{encoded}?width=1080&height=1920&nologo=true"
-        path = f"scene_{i}.jpg"
+        prompt = scene.get("image_prompt", "") if isinstance(scene, dict) else str(scene)
+        encoded = urllib.parse.quote(prompt, safe="")
+        # Lower resolution avoids most anonymous 402/rate-limit rejections;
+        # FFmpeg scales it back up to 1080x1920 during rendering.
+        url = (
+            f"https://image.pollinations.ai/prompt/{encoded}"
+            f"?width=720&height=1280&nologo=true&seed={int(time.time()) + i}"
+        )
+        out_path = os.path.join(out_dir, f"scene_{i + 1}.jpg")
         success = False
+
         for attempt in range(1, max_retries + 1):
             try:
-                r = requests.get(url, timeout=60)
-                r.raise_for_status()
-                with open(path, "wb") as f:
-                    f.write(r.content)
-                paths.append(path)
+                resp = requests.get(
+                    url,
+                    timeout=60,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+                if resp.status_code == 402:
+                    print(
+                        f"Image {i + 1} attempt {attempt}: 402 Payment Required "
+                        f"(rate-limited by Pollinations). Waiting..."
+                    )
+                    time.sleep(5 * attempt)
+                    continue
+                resp.raise_for_status()
+                with open(out_path, "wb") as f:
+                    f.write(resp.content)
+                paths.append(out_path)
                 success = True
                 break
             except Exception as e:
                 print(f"Image {i + 1} attempt {attempt} failed: {e}")
-                if attempt < max_retries:
-                    time.sleep(5)
+                time.sleep(4 * attempt)
+
         if not success:
-            raise RuntimeError(f"Failed to download image {i + 1} after {max_retries} attempts.")
+            if paths:
+                # Reuse the previous downloaded scene image so the Short still builds
+                print(f"Image {i + 1} fallback: reusing previous scene image.")
+                shutil.copy(paths[-1], out_path)
+                paths.append(out_path)
+            else:
+                raise RuntimeError(
+                    f"Failed to download image {i + 1} after {max_retries} attempts."
+                )
+
+        # Pause between requests to avoid triggering rate limits
+        time.sleep(4)
+
     return paths
+
 
 
 # --- 3. Generate Voiceover + Timed SRT Captions with edge-tts ---
