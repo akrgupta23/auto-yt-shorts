@@ -126,7 +126,7 @@ Rules:
 - Open with a punchy 1-sentence hook that stops scrolling immediately.
 - Narration length: 110 to 145 words (about 45-55 seconds spoken).
 - Keep language vivid, suspenseful, and conversational. No stage directions, no emojis in narration.
-- Provide exactly 4 distinct visual scenes matching the story beats, with cinematic vertical 9:16 image prompts (no text inside images).
+- Provide exactly 12 distinct visual scenes matching the story beats, with cinematic vertical 9:16 image prompts (no text inside images).
 - Return ONLY valid JSON with this exact schema:
 {{
   "title": "Catchy Title Under 70 Chars #Shorts",
@@ -422,7 +422,7 @@ def build_video(
 
     if bg_music:
         filter_complex = (
-            f"[0:v]subtitles='{srt_escaped}':force_style='{sub_style}'[v];"
+            f"[0:v]subtitles='{srt_escaped}':force_style='{sub_style}',eq=contrast=1.12:brightness=-0.03:saturation=0.72,colorchannelmixer=rr=0.95:rg=0.05:rb=0.0:gr=0.05:gg=0.90:gb=0.05:br=0.0:bg=0.05:bb=0.82,noise=alls=14:allf=t+u,rgbashift=rh=4:bh=-4,vignette=PI/4.5[v];"
             f"[1:a]volume=1.0[vo];"
             f"[2:a]volume=0.14,aloop=loop=-1:size=2e+09,atrim=0:{duration:.3f}[bg];"
             f"[3:a]atrim=0:0.45,volume=0.55[thump];"
@@ -464,7 +464,7 @@ def build_video(
         ]
     else:
         filter_complex = (
-            f"[0:v]subtitles='{srt_escaped}':force_style='{sub_style}'[v];"
+            f"[0:v]subtitles='{srt_escaped}':force_style='{sub_style}',eq=contrast=1.12:brightness=-0.03:saturation=0.72,colorchannelmixer=rr=0.95:rg=0.05:rb=0.0:gr=0.05:gg=0.90:gb=0.05:br=0.0:bg=0.05:bb=0.82,noise=alls=14:allf=t+u,rgbashift=rh=4:bh=-4,vignette=PI/4.5[v];"
             f"[1:a]volume=1.0[vo];"
             f"[2:a]volume=0.04,atrim=0:{duration:.3f}[bed];"
             f"[3:a]atrim=0:0.45,volume=0.55[thump];"
