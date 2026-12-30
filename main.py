@@ -512,7 +512,7 @@ def build_video(
 
 
 # ---------------------------------------------------------------------------
-# Step 5: Upload to YouTube (Unlisted)
+# Step 5: Upload to YouTube (Public)
 # ---------------------------------------------------------------------------
 def upload_to_youtube(video_path: str, data: dict) -> str:
     creds = Credentials(
@@ -534,7 +534,7 @@ def upload_to_youtube(video_path: str, data: dict) -> str:
             "categoryId": "22",
         },
         "status": {
-            "privacyStatus": "unlisted",
+            "privacyStatus": "public",
             "selfDeclaredMadeForKids": False,
         },
     }
@@ -571,7 +571,7 @@ def main() -> None:
         tg_notify("4/5 Rendering video with FFmpeg...")
         build_video(imgs, AUDIO_PATH, SRT_PATH, OUTPUT_VIDEO)
 
-        print("5/5 Uploading Unlisted Short to YouTube...")
+        print("5/5 Uploading Public Short to YouTube...")
         tg_notify("5/5 Uploading to YouTube...")
         link = upload_to_youtube(OUTPUT_VIDEO, data)
 
@@ -579,7 +579,7 @@ def main() -> None:
         save_history(history)
 
         print(f"Done! Uploaded: {link}")
-        tg_notify(f"Short uploaded (Unlisted):\n{data['title']}\n{link}")
+        tg_notify(f"Short uploaded (Public):\n{data['title']}\n{link}")
 
     except Exception as e:
         print(f"Short pipeline failed: {e}")
