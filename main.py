@@ -565,7 +565,7 @@ def main() -> None:
 
         print("3/5 Generating voiceover & synced captions (Speechify)...")
         tg_notify("3/5 Generating Speechify voiceover & captions...")
-                make_audio_and_srt(data["narration"], data["voice"])
+        make_audio_and_srt(data["narration"], data["voice"])
 
         print("4/5 Rendering vertical video with FFmpeg...")
         tg_notify("4/5 Rendering video with FFmpeg...")
