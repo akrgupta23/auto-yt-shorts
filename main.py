@@ -7,8 +7,6 @@ import time
 from pathlib import Path
 
 import requests
-from google import genai
-from google.genai import types
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -44,14 +42,14 @@ VOICE_OPTIONS = [
     "hugh_32",
 ]
 
-# Best Gemini models first, with automatic fallback on 503 / rate limits / 404
+# Gemini 3.8 only — no lower Gemini variants
 GEMINI_MODELS_PRIORITY = (
     "gemini-3.8-pro",
     "gemini-3.8-flash",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
 )
+
+GROQ_FALLBACK_MODEL = "openai/gpt-oss-120b"
+CF_TEXT_FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 
 
 # ---------------------------------------------------------------------------
@@ -107,10 +105,14 @@ def get_audio_duration(path: str) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Script Generation (Gemini with priority fallback)
+# Step 1: Script Generation (Gemini 3.8 -> Groq -> Cloudflare Workers AI)
 # ---------------------------------------------------------------------------
 def generate_script(niche: str, recent_titles: list[str]) -> dict:
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    gemini_key = os.environ.get("GEMINI_API_KEY")
+    groq_key = os.environ.get("GROQ_API_KEY")
+    cf_account = os.environ.get("CF_ACCOUNT_ID")
+    cf_token = os.environ.get("CF_API_TOKEN")
+
     avoid_block = "\n".join(f"- {t}" for t in recent_titles[-40:]) or "None yet"
 
     prompt = f"""
@@ -140,40 +142,100 @@ Rules:
 }}
 """
 
-    response = None
+    text_out = None
     last_err = None
-    for model_name in GEMINI_MODELS_PRIORITY:
+
+    # 1. Primary: Gemini 3.8 only (REST API, no google-genai package needed)
+    if gemini_key:
+        gemini_payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
+        for model_name in GEMINI_MODELS_PRIORITY:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent?key={gemini_key}"
+            )
+            for attempt in range(1, 3):
+                try:
+                    print(f"Trying Gemini model: {model_name} (attempt {attempt})...")
+                    resp = requests.post(url, json=gemini_payload, timeout=60)
+                    resp.raise_for_status()
+                    body = resp.json()
+                    text_out = body["candidates"][0]["content"]["parts"][0]["text"]
+                    print(f"Script generated using: {model_name}")
+                    break
+                except Exception as e:
+                    last_err = e
+                    print(f"Gemini {model_name} attempt {attempt} failed: {e}")
+                    time.sleep(3 * attempt)
+            if text_out:
+                break
+
+    # 2. Fallback 1: Groq free tier (if GROQ_API_KEY is set)
+    if not text_out and groq_key:
+        groq_url = "https://api.groq.com/openai/v1/chat/completions"
+        groq_headers = {
+            "Authorization": f"Bearer {groq_key}",
+            "Content-Type": "application/json",
+        }
+        groq_payload = {
+            "model": GROQ_FALLBACK_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": {"type": "json_object"},
+        }
         for attempt in range(1, 3):
             try:
-                print(f"Trying Gemini model: {model_name} (attempt {attempt})...")
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                    ),
-                )
-                print(f"Script generated using: {model_name}")
+                print(f"Trying Groq fallback: {GROQ_FALLBACK_MODEL} (attempt {attempt})...")
+                resp = requests.post(groq_url, headers=groq_headers, json=groq_payload, timeout=60)
+                resp.raise_for_status()
+                text_out = resp.json()["choices"][0]["message"]["content"]
+                print(f"Script generated using: Groq ({GROQ_FALLBACK_MODEL})")
                 break
             except Exception as e:
                 last_err = e
-                print(f"Gemini {model_name} attempt {attempt} failed: {e}")
+                print(f"Groq attempt {attempt} failed: {e}")
                 time.sleep(3 * attempt)
-        if response is not None:
-            break
 
-    if response is None or not response.text:
-        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+    # 3. Fallback 2: Cloudflare Workers AI (uses your existing CF credentials)
+    if not text_out and cf_account and cf_token:
+        cf_url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{cf_account}"
+            f"/ai/run/{CF_TEXT_FALLBACK_MODEL}"
+        )
+        cf_headers = {"Authorization": f"Bearer {cf_token}"}
+        cf_payload = {
+            "messages": [
+                {"role": "system", "content": "Return ONLY valid JSON with no markdown or extra text."},
+                {"role": "user", "content": prompt},
+            ]
+        }
+        for attempt in range(1, 3):
+            try:
+                print(f"Trying Cloudflare text fallback (attempt {attempt})...")
+                resp = requests.post(cf_url, headers=cf_headers, json=cf_payload, timeout=60)
+                resp.raise_for_status()
+                result = resp.json()["result"]["response"]
+                text_out = json.dumps(result) if isinstance(result, dict) else str(result)
+                print(f"Script generated using: Cloudflare ({CF_TEXT_FALLBACK_MODEL})")
+                break
+            except Exception as e:
+                last_err = e
+                print(f"Cloudflare text fallback attempt {attempt} failed: {e}")
+                time.sleep(3 * attempt)
 
-    raw = response.text.strip()
+    if not text_out:
+        raise RuntimeError(f"All AI script providers failed. Last error: {last_err}")
+
+    raw = text_out.strip()
     start_idx = raw.find("{")
     end_idx = raw.rfind("}")
     if start_idx == -1 or end_idx == -1:
-        raise ValueError(f"Gemini did not return valid JSON:\n{raw[:300]}")
+        raise ValueError(f"Model did not return valid JSON:\n{raw[:300]}")
 
     data = json.loads(raw[start_idx : end_idx + 1])
     if not data.get("scenes"):
-        raise ValueError("Gemini JSON is missing 'scenes'.")
+        raise ValueError("Returned JSON is missing 'scenes'.")
 
     data["niche"] = niche
     data["voice"] = random.choice(VOICE_OPTIONS)
@@ -492,7 +554,7 @@ def main() -> None:
         history = load_history()
         niche = NICHES[len(history) % len(NICHES)]
 
-        print("1/5 Generating script with Gemini...")
+        print("1/5 Generating script...")
         tg_notify(f"1/5 Generating script [{niche}]...")
         data = generate_script(niche, history)
         print(f"Script ready [{niche}]: {data['title']}")
@@ -503,27 +565,4 @@ def main() -> None:
 
         print("3/5 Generating voiceover & synced captions (Speechify)...")
         tg_notify("3/5 Generating Speechify voiceover & captions...")
-        make_audio_and_srt(data["narration"], data["voice"])
-
-        print("4/5 Rendering vertical video with FFmpeg...")
-        tg_notify("4/5 Rendering video with FFmpeg...")
-        build_video(imgs, AUDIO_PATH, SRT_PATH, OUTPUT_VIDEO)
-
-        print("5/5 Uploading Unlisted Short to YouTube...")
-        tg_notify("5/5 Uploading to YouTube...")
-        link = upload_to_youtube(OUTPUT_VIDEO, data)
-
-        history.append(data["title"])
-        save_history(history)
-
-        print(f"Done! Uploaded: {link}")
-        tg_notify(f"Short uploaded (Unlisted):\n{data['title']}\n{link}")
-
-    except Exception as e:
-        print(f"Short pipeline failed: {e}")
-        tg_notify(f"Short pipeline failed:\n{e}")
-        raise
-
-
-if __name__ == "__main__":
-    main()
+        ma
