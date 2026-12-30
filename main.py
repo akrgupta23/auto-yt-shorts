@@ -3,8 +3,11 @@ import json
 import os
 import random
 import subprocess
+import time
 import urllib.parse
 from datetime import datetime, timezone
+from pathlib import Path
+
 import edge_tts
 import requests
 from google import genai
@@ -23,16 +26,66 @@ NICHES = [
     ("AI Tools & Tech Explainers", "en-US-GuyNeural"),
 ]
 
-# 1. Pick a random niche & generate a high-retention hook + script via Gemini
+HISTORY_FILE = "history.json"
+
+
+# --- Helpers: GitHub Step Summary & Telegram Alerts ---
+def write_summary(text):
+    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_file:
+        with open(summary_file, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+
+
+def notify(message):
+    print(message)
+    token = os.environ.get("TG_BOT_TOKEN")
+    chat_id = os.environ.get("TG_CHAT_ID")
+    if token and chat_id:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": message},
+                timeout=15,
+            )
+        except Exception as e:
+            print(f"Telegram alert skipped: {e}")
+
+
+# --- History Tracking (Prevents Duplicate Topics) ---
+def load_history():
+    if os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return []
+    return []
+
+
+def save_history(title):
+    history = load_history()
+    history.append(title)
+    history = history[-30:]  # Keep the last 30 titles
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2)
+
+
+# --- 1. Generate Script & Scene Prompts via Gemini ---
 def generate_script():
     niche, voice = random.choice(NICHES)
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    past_titles = load_history()
+    avoid_block = ""
+    if past_titles:
+        avoid_list = "\n".join(f"- {t}" for t in past_titles[-20:])
+        avoid_block = f"\nDo NOT repeat or closely resemble any of these recent topics:\n{avoid_list}\n"
 
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     prompt = f"""
     Niche: {niche}
-    Current Timestamp (use to pick a fresh, unique angle): {now_str}
-
+    Current Timestamp: {now_str}
+    {avoid_block}
     Write a high-retention 30-to-40 second YouTube Short.
     RULES:
     - The FIRST sentence MUST be a punchy, curiosity-driven hook (under 12 words) that stops viewers from scrolling.
@@ -63,24 +116,46 @@ def generate_script():
     data["voice"] = voice
     return data
 
-# 2. Download free vertical AI images from Pollinations.ai
-def download_images(scenes):
+
+# --- 2. Download Vertical AI Images with Retry Logic ---
+def download_images(scenes, max_retries=3):
     paths = []
     for i, scene in enumerate(scenes):
         encoded = urllib.parse.quote(scene)
         url = f"https://image.pollinations.ai/prompt/{encoded}?width=1080&height=1920&nologo=true"
-        r = requests.get(url, timeout=60)
-        r.raise_for_status()
         path = f"scene_{i}.jpg"
-        with open(path, "wb") as f:
-            f.write(r.content)
-        paths.append(path)
+        success = False
+        for attempt in range(1, max_retries + 1):
+            try:
+                r = requests.get(url, timeout=60)
+                r.raise_for_status()
+                with open(path, "wb") as f:
+                    f.write(r.content)
+                paths.append(path)
+                success = True
+                break
+            except Exception as e:
+                print(f"Image {i + 1} attempt {attempt} failed: {e}")
+                if attempt < max_retries:
+                    time.sleep(5)
+        if not success:
+            raise RuntimeError(f"Failed to download image {i + 1} after {max_retries} attempts.")
     return paths
 
-# 3. Generate voiceover with edge-tts using the niche-matched voice
-async def make_audio(text, voice, out_file="voice.mp3"):
+
+# --- 3. Generate Voiceover + Timed SRT Captions with edge-tts ---
+async def make_audio_and_srt(text, voice, audio_file="voice.mp3", srt_file="captions.srt"):
     communicate = edge_tts.Communicate(text, voice=voice, rate="+5%")
-    await communicate.save(out_file)
+    submaker = edge_tts.SubMaker()
+    with open(audio_file, "wb") as f:
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                f.write(chunk["data"])
+            elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
+                submaker.feed(chunk)
+    with open(srt_file, "w", encoding="utf-8") as f:
+        f.write(submaker.get_srt())
+
 
 def get_audio_duration(audio_file):
     cmd = [
@@ -89,11 +164,12 @@ def get_audio_duration(audio_file):
     ]
     return float(subprocess.check_output(cmd).decode().strip())
 
-# 4. Generate built-in SFX (hook bass hit, transition swoosh, ambient bed) via FFmpeg
+
+# --- 4. Mix Voiceover + Hook Thump + Swooshes + Music (or Ambient Drone) ---
 def build_sfx_mix(voice_file, duration, num_scenes, out_audio="mixed_audio.m4a"):
     per_scene = duration / num_scenes
 
-    # Deep hook thump (0.0s - 0.8s)
+    # Hook bass hit at 0.0s
     subprocess.run([
         "ffmpeg", "-y", "-f", "lavfi",
         "-i", "sine=frequency=55:duration=0.8",
@@ -101,7 +177,7 @@ def build_sfx_mix(voice_file, duration, num_scenes, out_audio="mixed_audio.m4a")
         "hook_hit.wav"
     ], check=True)
 
-    # Short transition swoosh (0.45s filtered white noise)
+    # Scene-transition swoosh
     subprocess.run([
         "ffmpeg", "-y", "-f", "lavfi",
         "-i", "anoisesrc=d=0.45:c=pink:r=44100",
@@ -109,16 +185,26 @@ def build_sfx_mix(voice_file, duration, num_scenes, out_audio="mixed_audio.m4a")
         "swoosh.wav"
     ], check=True)
 
-    # Subtle ambient low drone for the full video
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "lavfi",
-        "-i", f"sine=frequency=65:duration={duration:.2f}",
-        "-af", "lowpass=f=180,volume=0.04",
-        "ambient.wav"
-    ], check=True)
+    # Background track: pick random MP3 from music/ if available, else generate drone
+    music_files = list(Path("music").glob("*.mp3")) if Path("music").exists() else []
+    if music_files:
+        chosen_music = str(random.choice(music_files))
+        print(f"Using background music: {chosen_music}")
+        subprocess.run([
+            "ffmpeg", "-y", "-stream_loop", "-1", "-i", chosen_music,
+            "-t", f"{duration:.2f}",
+            "-af", "volume=0.10,afade=t=out:st={:.2f}:d=1.5".format(max(0, duration - 1.5)),
+            "bg_bed.wav"
+        ], check=True)
+    else:
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", f"sine=frequency=65:duration={duration:.2f}",
+            "-af", "lowpass=f=180,volume=0.04",
+            "bg_bed.wav"
+        ], check=True)
 
-    # Build FFmpeg filter_complex to place hook_hit at 0ms and swooshes at each scene change
-    inputs = ["-i", voice_file, "-i", "ambient.wav", "-i", "hook_hit.wav"]
+    inputs = ["-i", voice_file, "-i", "bg_bed.wav", "-i", "hook_hit.wav"]
     mix_labels = ["[0:a]", "[1:a]", "[2:a]"]
     filter_parts = []
 
@@ -135,16 +221,16 @@ def build_sfx_mix(voice_file, duration, num_scenes, out_audio="mixed_audio.m4a")
         f"{''.join(mix_labels)}amix=inputs={total_inputs}:duration=first:dropout_transition=2:normalize=0[outa]"
     )
 
-    cmd = [
+    subprocess.run([
         "ffmpeg", "-y", *inputs,
         "-filter_complex", ";".join(filter_parts),
         "-map", "[outa]", "-c:a", "aac", "-b:a", "192k", out_audio
-    ]
-    subprocess.run(cmd, check=True)
+    ], check=True)
     return out_audio
 
-# 5. Stitch images with smooth zoom + mixed voiceover/SFX into vertical MP4
-def build_video(images, mixed_audio, duration, out_file="short.mp4"):
+
+# --- 5. Stitch Video Clips + Burn-In Safe-Zone Captions ---
+def build_video(images, mixed_audio, srt_file, duration, out_file="short.mp4"):
     per_scene = duration / len(images)
     clips = []
 
@@ -152,29 +238,35 @@ def build_video(images, mixed_audio, duration, out_file="short.mp4"):
         clip = f"clip_{i}.mp4"
         frames = int(per_scene * 30)
         zoom_expr = (
-            f"min(zoom+0.0012,1.15)" if i % 2 == 0
-            else f"max(1.15-0.0012*on,1.0)"
+            "min(zoom+0.0012,1.15)" if i % 2 == 0
+            else "max(1.15-0.0012*on,1.0)"
         )
-        cmd = [
+        subprocess.run([
             "ffmpeg", "-y", "-loop", "1", "-i", img,
             "-vf", f"scale=1080:1920,zoompan=z='{zoom_expr}':d={frames}:s=1080x1920:fps=30",
             "-t", f"{per_scene:.2f}", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip
-        ]
-        subprocess.run(cmd, check=True)
+        ], check=True)
         clips.append(clip)
 
     with open("concat.txt", "w") as f:
         for c in clips:
             f.write(f"file '{c}'\n")
 
-    cmd_final = [
+    # Burn high-contrast captions centered safely away from Shorts UI buttons
+    sub_style = (
+        "Alignment=2,MarginV=360,FontSize=20,Bold=1,"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1"
+    )
+    subprocess.run([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat.txt",
-        "-i", mixed_audio, "-c:v", "libx264", "-c:a", "copy", "-shortest", out_file
-    ]
-    subprocess.run(cmd_final, check=True)
+        "-i", mixed_audio,
+        "-vf", f"subtitles={srt_file}:force_style='{sub_style}'",
+        "-c:v", "libx264", "-c:a", "copy", "-shortest", out_file
+    ], check=True)
     return out_file
 
-# 6. Upload to YouTube Shorts (Unlisted for your review)
+
+# --- 6. Upload to YouTube Shorts (Unlisted) ---
 def upload_to_youtube(video_file, data):
     creds = Credentials(
         token=None,
@@ -206,20 +298,43 @@ def upload_to_youtube(video_file, data):
         media_body=MediaFileUpload(video_file, chunksize=-1, resumable=True),
     )
     response = request.execute()
-    print(f"Uploaded [{data['niche']}] successfully! Video ID: {response['id']}")
+    return response["id"]
+
 
 if __name__ == "__main__":
-    print("Generating script...")
-    data = generate_script()
-    print(f"Selected niche: {data['niche']} | Title: {data['title']}")
-    print("Downloading images...")
-    imgs = download_images(data["scenes"])
-    print("Generating voiceover...")
-    asyncio.run(make_audio(data["narration"], data["voice"]))
-    duration = get_audio_duration("voice.mp3")
-    print("Building SFX audio mix...")
-    mixed_audio = build_sfx_mix("voice.mp3", duration, len(imgs))
-    print("Rendering Short...")
-    video = build_video(imgs, mixed_audio, duration)
-    print("Uploading to YouTube (unlisted)...")
-    upload_to_youtube(video, data)
+    try:
+        notify("1/5 Generating script with Gemini...")
+        data = generate_script()
+        notify(f"Script ready [{data['niche']}]: {data['title']}")
+
+        notify("2/5 Downloading vertical AI images...")
+        imgs = download_images(data["scenes"])
+
+        notify("3/5 Generating voiceover & timed captions...")
+        asyncio.run(make_audio_and_srt(data["narration"], data["voice"]))
+        duration = get_audio_duration("voice.mp3")
+
+        notify("4/5 Mixing SFX & rendering Short with captions...")
+        mixed_audio = build_sfx_mix("voice.mp3", duration, len(imgs))
+        video = build_video(imgs, mixed_audio, "captions.srt", duration)
+
+        notify("5/5 Uploading to YouTube (Unlisted)...")
+        video_id = upload_to_youtube(video, data)
+        save_history(data["title"])
+
+        yt_url = f"https://youtube.com/shorts/{video_id}"
+        write_summary(f"""
+### Short Uploaded (Unlisted)
+| Field | Value |
+| :--- | :--- |
+| **Niche** | {data['niche']} |
+| **Title** | {data['title']} |
+| **Duration** | {duration:.1f}s |
+| **Status** | Unlisted (ready to review) |
+| **YouTube Link** | {yt_url} |
+""")
+        notify(f"Done! Unlisted Short ready to review:\n{yt_url}")
+
+    except Exception as e:
+        notify(f"Short pipeline failed: {e}")
+        raise
