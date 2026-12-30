@@ -565,4 +565,28 @@ def main() -> None:
 
         print("3/5 Generating voiceover & synced captions (Speechify)...")
         tg_notify("3/5 Generating Speechify voiceover & captions...")
-        ma
+                make_audio_and_srt(data["narration"], data["voice"])
+
+        print("4/5 Rendering vertical video with FFmpeg...")
+        tg_notify("4/5 Rendering video with FFmpeg...")
+        build_video(imgs, AUDIO_PATH, SRT_PATH, OUTPUT_VIDEO)
+
+        print("5/5 Uploading Unlisted Short to YouTube...")
+        tg_notify("5/5 Uploading to YouTube...")
+        link = upload_to_youtube(OUTPUT_VIDEO, data)
+
+        history.append(data["title"])
+        save_history(history)
+
+        print(f"Done! Uploaded: {link}")
+        tg_notify(f"Short uploaded (Unlisted):\n{data['title']}\n{link}")
+
+    except Exception as e:
+        print(f"Short pipeline failed: {e}")
+        tg_notify(f"Short pipeline failed:\n{e}")
+        raise
+
+
+if __name__ == "__main__":
+    main()
+
