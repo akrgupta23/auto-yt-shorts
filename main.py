@@ -1,14 +1,11 @@
-import asyncio
+import base64
 import json
 import os
 import random
 import subprocess
 import time
-import urllib.parse
-from datetime import datetime, timezone
 from pathlib import Path
 
-import edge_tts
 import requests
 from google import genai
 from google.auth.transport.requests import Request
@@ -16,297 +13,400 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
+# ---------------------------------------------------------------------------
+# Configuration & Constants
+# ---------------------------------------------------------------------------
+HISTORY_FILE = Path("history.json")
+MUSIC_DIR = Path("music")
+IMAGES_DIR = Path("images")
+AUDIO_PATH = "voice.mp3"
+SRT_PATH = "captions.srt"
+OUTPUT_VIDEO = "short.mp4"
+
 NICHES = [
-    ("Psychology & Human Behavior", "en-US-AndrewNeural"),
-    ("History & Lost Places", "en-US-ChristopherNeural"),
-    ("Horror & Scary Stories", "en-US-DavisNeural"),
-    ("True Crime & Unsolved Mysteries", "en-US-EricNeural"),
-    ("Space, Science & What If", "en-US-AndrewNeural"),
-    ("Stoicism & Philosophy", "en-US-BrianNeural"),
-    ("AI Tools & Tech Explainers", "en-US-GuyNeural"),
+    "Psychology & Human Behavior",
+    "History & Lost Places",
+    "Horror & Unexplained Mysteries",
+    "True Crime & Unsolved Cases",
+    "Space & Cosmic Anomalies",
+    "Stoicism & Ancient Wisdom",
+    "Future Tech & AI Secrets",
 ]
 
-HISTORY_FILE = "history.json"
+# Speechify simba-3.2 built-in English voices
+VOICE_OPTIONS = [
+    "geffen_32",
+    "harper_32",
+    "dominic_32",
+    "beatrice_32",
+    "edmund_32",
+    "hugh_32",
+]
 
 
-# --- Helpers: GitHub Step Summary & Telegram Alerts ---
-def write_summary(text):
-    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary_file:
-        with open(summary_file, "a", encoding="utf-8") as f:
-            f.write(text + "\n")
-
-
-def notify(message):
-    print(message)
+# ---------------------------------------------------------------------------
+# Helpers: Telegram & History
+# ---------------------------------------------------------------------------
+def tg_notify(message: str) -> None:
     token = os.environ.get("TG_BOT_TOKEN")
     chat_id = os.environ.get("TG_CHAT_ID")
-    if token and chat_id:
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat_id, "text": message},
-                timeout=15,
-            )
-        except Exception as e:
-            print(f"Telegram alert skipped: {e}")
+    if not token or not chat_id:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": message, "disable_web_page_preview": False},
+            timeout=15,
+        )
+    except Exception as e:
+        print(f"Telegram notify failed: {e}")
 
 
-# --- History Tracking (Prevents Duplicate Topics) ---
-def load_history():
-    if os.path.exists(HISTORY_FILE):
+def load_history() -> list[str]:
+    if HISTORY_FILE.exists():
         try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+            data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data
         except Exception:
-            return []
+            pass
     return []
 
 
-def save_history(title):
-    history = load_history()
-    history.append(title)
-    history = history[-30:]  # Keep the last 30 titles
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2)
+def save_history(history: list[str]) -> None:
+    HISTORY_FILE.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-# --- 1. Generate Script & Scene Prompts via Gemini ---
-def generate_script():
-    niche, voice = random.choice(NICHES)
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    past_titles = load_history()
-    avoid_block = ""
-    if past_titles:
-        avoid_list = "\n".join(f"- {t}" for t in past_titles[-20:])
-        avoid_block = f"\nDo NOT repeat or closely resemble any of these recent topics:\n{avoid_list}\n"
+def get_audio_duration(path: str) -> float:
+    res = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return float(res.stdout.strip())
 
+
+# ---------------------------------------------------------------------------
+# Step 1: Script Generation (Gemini)
+# ---------------------------------------------------------------------------
+def generate_script(niche: str, recent_titles: list[str]) -> dict:
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f"""
-    Niche: {niche}
-    Current Timestamp: {now_str}
-    {avoid_block}
-    Write a high-retention 30-to-40 second YouTube Short.
-    RULES:
-    - The FIRST sentence MUST be a punchy, curiosity-driven hook (under 12 words) that stops viewers from scrolling.
-    - Keep sentences short and dramatic for voiceover pacing.
-    - End with a subtle loop or thought-provoking closing line.
+    avoid_block = "\n".join(f"- {t}" for t in recent_titles[-40:]) or "None yet"
 
-    Return ONLY valid JSON with these exact keys:
-    {{
-      "title": "Catchy curiosity title under 70 chars #Shorts",
-      "description": "Short engaging description with 3 relevant hashtags #Shorts",
-      "tags": ["shorts", "facts", "viral"],
-      "narration": "75-95 word script starting immediately with the hook.",
-      "scenes": [
-        "Vertical 9:16 dramatic cinematic image prompt matching the hook",
-        "Vertical 9:16 cinematic image prompt for scene 2",
-        "Vertical 9:16 cinematic image prompt for scene 3",
-        "Vertical 9:16 cinematic image prompt for scene 4"
-      ]
-    }}
-    """
+    prompt = f"""
+You are a viral YouTube Shorts scriptwriter.
+Create ONE faceless YouTube Short script for the niche: "{niche}".
+
+Avoid repeating or closely paraphrasing any of these previous titles:
+{avoid_block}
+
+Rules:
+- Open with a punchy 1-sentence hook that stops scrolling immediately.
+- Narration length: 110 to 145 words (about 45-55 seconds spoken).
+- Keep language vivid, suspenseful, and conversational. No stage directions, no emojis in narration.
+- Provide exactly 4 distinct visual scenes matching the story beats, with cinematic vertical 9:16 image prompts (no text inside images).
+- Return ONLY valid JSON (no markdown fences) with this exact schema:
+{{
+  "title": "Catchy Title Under 70 Chars #Shorts",
+  "description": "Short engaging description with 3-5 relevant hashtags including #Shorts",
+  "tags": ["shorts", "facts", "tag3", "tag4", "tag5"],
+  "narration": "Full spoken voiceover script here.",
+  "scenes": [
+    {{"image_prompt": "Vertical 9:16 cinematic ..."}},
+    {{"image_prompt": "Vertical 9:16 cinematic ..."}},
+    {{"image_prompt": "Vertical 9:16 cinematic ..."}},
+    {{"image_prompt": "Vertical 9:16 cinematic ..."}}
+  ]
+}}
+"""
+
     response = client.models.generate_content(
         model="gemini-3.8-flash",
         contents=prompt,
-        config={"response_mime_type": "application/json"},
     )
-    data = json.loads(response.text)
+    raw = response.text.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```", 2)[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+        raw = raw.strip()
+
+    data = json.loads(raw)
     data["niche"] = niche
-    data["voice"] = voice
+    data["voice"] = random.choice(VOICE_OPTIONS)
     return data
 
 
-# --- 2. Download Vertical AI Images with Retry Logic ---
-def download_images(scenes, out_dir="images", max_retries=3):
-    import os
-    import time
-    import shutil
-    import urllib.parse
-    import requests
+# ---------------------------------------------------------------------------
+# Step 2: Vertical AI Images (Cloudflare Workers AI - flux-1-schnell)
+# ---------------------------------------------------------------------------
+def download_images(scenes: list[dict], out_dir: Path = IMAGES_DIR) -> list[str]:
+    account_id = os.environ["CF_ACCOUNT_ID"]
+    api_token = os.environ["CF_API_TOKEN"]
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+        "/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    )
+    headers = {"Authorization": f"Bearer {api_token}"}
 
-    os.makedirs(out_dir, exist_ok=True)
-    paths = []
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[str] = []
 
     for i, scene in enumerate(scenes):
         prompt = scene.get("image_prompt", "") if isinstance(scene, dict) else str(scene)
-        encoded = urllib.parse.quote(prompt, safe="")
-        # Lower resolution avoids most anonymous 402/rate-limit rejections;
-        # FFmpeg scales it back up to 1080x1920 during rendering.
-        url = (
-            f"https://image.pollinations.ai/prompt/{encoded}"
-            f"?width=720&height=1280&nologo=true&seed={int(time.time()) + i}"
+        out_path = str(out_dir / f"scene_{i + 1}.jpg")
+
+        resp = requests.post(
+            url,
+            headers=headers,
+            json={
+                "prompt": f"{prompt}, vertical 9:16 portrait composition, cinematic lighting, ultra detailed, no text",
+                "steps": 4,
+            },
+            timeout=60,
         )
-        out_path = os.path.join(out_dir, f"scene_{i + 1}.jpg")
-        success = False
+        resp.raise_for_status()
 
-        for attempt in range(1, max_retries + 1):
-            try:
-                resp = requests.get(
-                    url,
-                    timeout=60,
-                    headers={"User-Agent": "Mozilla/5.0"},
-                )
-                if resp.status_code == 402:
-                    print(
-                        f"Image {i + 1} attempt {attempt}: 402 Payment Required "
-                        f"(rate-limited by Pollinations). Waiting..."
-                    )
-                    time.sleep(5 * attempt)
-                    continue
-                resp.raise_for_status()
-                with open(out_path, "wb") as f:
-                    f.write(resp.content)
-                paths.append(out_path)
-                success = True
-                break
-            except Exception as e:
-                print(f"Image {i + 1} attempt {attempt} failed: {e}")
-                time.sleep(4 * attempt)
-
-        if not success:
-            if paths:
-                # Reuse the previous downloaded scene image so the Short still builds
-                print(f"Image {i + 1} fallback: reusing previous scene image.")
-                shutil.copy(paths[-1], out_path)
-                paths.append(out_path)
-            else:
-                raise RuntimeError(
-                    f"Failed to download image {i + 1} after {max_retries} attempts."
-                )
-
-        # Pause between requests to avoid triggering rate limits
-        time.sleep(4)
+        img_b64 = resp.json()["result"]["image"]
+        with open(out_path, "wb") as f:
+            f.write(base64.b64decode(img_b64))
+        paths.append(out_path)
+        print(f"Downloaded image {i + 1}/{len(scenes)}")
+        time.sleep(1)
 
     return paths
 
 
+# ---------------------------------------------------------------------------
+# Step 3: Voiceover & Word-Synced Captions (Speechify API - simba-3.2)
+# ---------------------------------------------------------------------------
+def make_audio_and_srt(
+    text: str,
+    voice_id: str = "geffen_32",
+    audio_path: str = AUDIO_PATH,
+    srt_path: str = SRT_PATH,
+) -> tuple[str, str]:
+    api_key = os.environ["SPEECHIFY_API_KEY"]
 
-# --- 3. Generate Voiceover + Timed SRT Captions with edge-tts ---
-async def make_audio_and_srt(text, voice, audio_file="voice.mp3", srt_file="captions.srt"):
-    communicate = edge_tts.Communicate(text, voice=voice, rate="+5%")
-    submaker = edge_tts.SubMaker()
-    with open(audio_file, "wb") as f:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                f.write(chunk["data"])
-            elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
-                submaker.feed(chunk)
-    with open(srt_file, "w", encoding="utf-8") as f:
-        f.write(submaker.get_srt())
+    resp = requests.post(
+        "https://api.speechify.ai/v1/audio/speech",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "input": text,
+            "voice_id": voice_id,
+            "model": "simba-3.2",
+            "audio_format": "mp3",
+            "options": {"loudness_normalization": True},
+        },
+        timeout=60,
+    )
+    resp.raise_for_status()
+    data = resp.json()
 
+    with open(audio_path, "wb") as f:
+        f.write(base64.b64decode(data["audio_data"]))
 
-def get_audio_duration(audio_file):
-    cmd = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", audio_file
-    ]
-    return float(subprocess.check_output(cmd).decode().strip())
+    def fmt_time(ms: float) -> str:
+        total_sec, rem_ms = divmod(int(ms), 1000)
+        h, rem = divmod(total_sec, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{s:02d},{rem_ms:03d}"
 
+    chunks = (data.get("speech_marks") or {}).get("chunks") or []
+    group_size = 4
+    srt_lines: list[str] = []
 
-# --- 4. Mix Voiceover + Hook Thump + Swooshes + Music (or Ambient Drone) ---
-def build_sfx_mix(voice_file, duration, num_scenes, out_audio="mixed_audio.m4a"):
-    per_scene = duration / num_scenes
-
-    # Hook bass hit at 0.0s
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "lavfi",
-        "-i", "sine=frequency=55:duration=0.8",
-        "-af", "afade=t=out:st=0.05:d=0.75,volume=0.35",
-        "hook_hit.wav"
-    ], check=True)
-
-    # Scene-transition swoosh
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "lavfi",
-        "-i", "anoisesrc=d=0.45:c=pink:r=44100",
-        "-af", "bandpass=f=900:w=600,afade=t=in:st=0:d=0.15,afade=t=out:st=0.15:d=0.3,volume=0.22",
-        "swoosh.wav"
-    ], check=True)
-
-    # Background track: pick random MP3 from music/ if available, else generate drone
-    music_files = list(Path("music").glob("*.mp3")) if Path("music").exists() else []
-    if music_files:
-        chosen_music = str(random.choice(music_files))
-        print(f"Using background music: {chosen_music}")
-        subprocess.run([
-            "ffmpeg", "-y", "-stream_loop", "-1", "-i", chosen_music,
-            "-t", f"{duration:.2f}",
-            "-af", "volume=0.10,afade=t=out:st={:.2f}:d=1.5".format(max(0, duration - 1.5)),
-            "bg_bed.wav"
-        ], check=True)
+    if chunks:
+        for idx, start_i in enumerate(range(0, len(chunks), group_size), start=1):
+            group = chunks[start_i : start_i + group_size]
+            start_ms = group[0]["start_time"]
+            end_ms = group[-1]["end_time"]
+            line_text = " ".join(w["value"] for w in group)
+            srt_lines.append(f"{idx}\n{fmt_time(start_ms)} --> {fmt_time(end_ms)}\n{line_text}\n")
     else:
-        subprocess.run([
-            "ffmpeg", "-y", "-f", "lavfi",
-            "-i", f"sine=frequency=65:duration={duration:.2f}",
-            "-af", "lowpass=f=180,volume=0.04",
-            "bg_bed.wav"
-        ], check=True)
+        duration_ms = get_audio_duration(audio_path) * 1000
+        words = text.split()
+        word_groups = [" ".join(words[i : i + group_size]) for i in range(0, len(words), group_size)]
+        step = duration_ms / max(len(word_groups), 1)
+        for idx, line_text in enumerate(word_groups, start=1):
+            srt_lines.append(
+                f"{idx}\n{fmt_time((idx - 1) * step)} --> {fmt_time(min(idx * step, duration_ms))}\n{line_text}\n"
+            )
 
-    inputs = ["-i", voice_file, "-i", "bg_bed.wav", "-i", "hook_hit.wav"]
-    mix_labels = ["[0:a]", "[1:a]", "[2:a]"]
-    filter_parts = []
-
-    for s in range(1, num_scenes):
-        delay_ms = max(0, int((s * per_scene - 0.15) * 1000))
-        idx = s + 2
-        inputs += ["-i", "swoosh.wav"]
-        lbl = f"[sw{s}]"
-        filter_parts.append(f"[{idx}:a]adelay={delay_ms}|{delay_ms}{lbl}")
-        mix_labels.append(lbl)
-
-    total_inputs = len(mix_labels)
-    filter_parts.append(
-        f"{''.join(mix_labels)}amix=inputs={total_inputs}:duration=first:dropout_transition=2:normalize=0[outa]"
-    )
-
-    subprocess.run([
-        "ffmpeg", "-y", *inputs,
-        "-filter_complex", ";".join(filter_parts),
-        "-map", "[outa]", "-c:a", "aac", "-b:a", "192k", out_audio
-    ], check=True)
-    return out_audio
+    Path(srt_path).write_text("\n".join(srt_lines), encoding="utf-8")
+    return audio_path, srt_path
 
 
-# --- 5. Stitch Video Clips + Burn-In Safe-Zone Captions ---
-def build_video(images, mixed_audio, srt_file, duration, out_file="short.mp4"):
-    per_scene = duration / len(images)
-    clips = []
+# ---------------------------------------------------------------------------
+# Step 4: Render Vertical Video (FFmpeg zoompan + SFX/music + safe captions)
+# ---------------------------------------------------------------------------
+def build_video(
+    image_paths: list[str],
+    audio_path: str = AUDIO_PATH,
+    srt_path: str = SRT_PATH,
+    output_path: str = OUTPUT_VIDEO,
+) -> str:
+    duration = get_audio_duration(audio_path)
+    fps = 30
+    scene_dur = duration / len(image_paths)
+    frames_per_scene = max(1, int(round(scene_dur * fps)))
 
-    for i, img in enumerate(images):
-        clip = f"clip_{i}.mp4"
-        frames = int(per_scene * 30)
+    # 1. Create individual zoompan clips and concat them
+    clip_paths: list[str] = []
+    for idx, img in enumerate(image_paths):
+        clip_path = f"clip_{idx + 1}.mp4"
         zoom_expr = (
-            "min(zoom+0.0012,1.15)" if i % 2 == 0
-            else "max(1.15-0.0012*on,1.0)"
+            "min(zoom+0.0012,1.15)" if idx % 2 == 0 else "if(lte(zoom,1.0),1.15,max(1.001,zoom-0.0012))"
         )
-        subprocess.run([
-            "ffmpeg", "-y", "-loop", "1", "-i", img,
-            "-vf", f"scale=1080:1920,zoompan=z='{zoom_expr}':d={frames}:s=1080x1920:fps=30",
-            "-t", f"{per_scene:.2f}", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip
-        ], check=True)
-        clips.append(clip)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loop",
+            "1",
+            "-i",
+            img,
+            "-vf",
+            (
+                f"scale=1080:1920:force_original_aspect_ratio=increase,"
+                f"crop=1080:1920,"
+                f"zoompan=z='{zoom_expr}':d={frames_per_scene}:s=1080x1920:fps={fps},"
+                f"format=yuv420p"
+            ),
+            "-t",
+            f"{scene_dur:.3f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-an",
+            clip_path,
+        ]
+        subprocess.run(cmd, check=True)
+        clip_paths.append(clip_path)
 
-    with open("concat.txt", "w") as f:
-        for c in clips:
-            f.write(f"file '{c}'\n")
+    concat_list = Path("concat.txt")
+    concat_list.write_text("\n".join(f"file '{p}'" for p in clip_paths), encoding="utf-8")
 
-    # Burn high-contrast captions centered safely away from Shorts UI buttons
+    # 2. Pick optional background music track or synthesize subtle ambient bed
+    music_files = list(MUSIC_DIR.glob("*.mp3")) + list(MUSIC_DIR.glob("*.wav")) if MUSIC_DIR.exists() else []
+    bg_music = str(random.choice(music_files)) if music_files else None
+
+    # Safe-zone subtitle style (centered slightly above YouTube Shorts UI chrome)
+    srt_escaped = srt_path.replace("\\", "/").replace(":", "\\:")
     sub_style = (
-        "Alignment=2,MarginV=360,FontSize=20,Bold=1,"
-        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1"
+        "FontName=Arial,FontSize=20,Bold=1,PrimaryColour=&H00FFFFFF,"
+        "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,"
+        "Alignment=2,MarginV=120"
     )
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat.txt",
-        "-i", mixed_audio,
-        "-vf", f"subtitles={srt_file}:force_style='{sub_style}'",
-        "-c:v", "libx264", "-c:a", "copy", "-shortest", out_file
-    ], check=True)
-    return out_file
+
+    if bg_music:
+        filter_complex = (
+            f"[0:v]subtitles='{srt_escaped}':force_style='{sub_style}'[v];"
+            f"[1:a]volume=1.0[vo];"
+            f"[2:a]volume=0.14,aloop=loop=-1:size=2e+09,atrim=0:{duration:.3f}[bg];"
+            f"[3:a]atrim=0:0.45,volume=0.55[thump];"
+            f"[vo][bg][thump]amix=inputs=3:duration=first:dropout_transition=2[a]"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-i",
+            audio_path,
+            "-i",
+            bg_music,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=58:duration=0.45,afade=t=out:st=0.05:d=0.40",
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            output_path,
+        ]
+    else:
+        filter_complex = (
+            f"[0:v]subtitles='{srt_escaped}':force_style='{sub_style}'[v];"
+            f"[1:a]volume=1.0[vo];"
+            f"[2:a]volume=0.04,atrim=0:{duration:.3f}[bed];"
+            f"[3:a]atrim=0:0.45,volume=0.55[thump];"
+            f"[vo][bed][thump]amix=inputs=3:duration=first:dropout_transition=2[a]"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-i",
+            audio_path,
+            "-f",
+            "lavfi",
+            "-i",
+            f"anoisesrc=color=brown:duration={duration:.3f},lowpass=f=220",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=58:duration=0.45,afade=t=out:st=0.05:d=0.40",
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            output_path,
+        ]
+
+    subprocess.run(cmd, check=True)
+    return output_path
 
 
-# --- 6. Upload to YouTube Shorts (Unlisted) ---
-def upload_to_youtube(video_file, data):
+# ---------------------------------------------------------------------------
+# Step 5: Upload to YouTube (Unlisted)
+# ---------------------------------------------------------------------------
+def upload_to_youtube(video_path: str, data: dict) -> str:
     creds = Credentials(
         token=None,
         refresh_token=os.environ["YT_REFRESH_TOKEN"],
@@ -320,9 +420,9 @@ def upload_to_youtube(video_file, data):
 
     body = {
         "snippet": {
-            "title": data["title"],
+            "title": data["title"][:100],
             "description": data["description"],
-            "tags": data["tags"],
+            "tags": data.get("tags", ["shorts"]),
             "categoryId": "22",
         },
         "status": {
@@ -331,49 +431,53 @@ def upload_to_youtube(video_file, data):
         },
     }
 
-    request = youtube.videos().insert(
-        part="snippet,status",
-        body=body,
-        media_body=MediaFileUpload(video_file, chunksize=-1, resumable=True),
-    )
+    media = MediaFileUpload(video_path, mimetype="video/mp4", resumable=True)
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
     response = request.execute()
-    return response["id"]
+    video_id = response["id"]
+    return f"https://youtube.com/shorts/{video_id}"
+
+
+# ---------------------------------------------------------------------------
+# Main Pipeline
+# ---------------------------------------------------------------------------
+def main() -> None:
+    try:
+        history = load_history()
+        niche = NICHES[len(history) % len(NICHES)]
+
+        print("1/5 Generating script with Gemini...")
+        tg_notify(f"1/5 Generating script [{niche}]...")
+        data = generate_script(niche, history)
+        print(f"Script ready [{niche}]: {data['title']}")
+
+        print("2/5 Generating vertical AI images (Cloudflare Workers AI)...")
+        tg_notify(f"2/5 Generating images for:\n{data['title']}")
+        imgs = download_images(data["scenes"])
+
+        print("3/5 Generating voiceover & synced captions (Speechify)...")
+        tg_notify("3/5 Generating Speechify voiceover & captions...")
+        make_audio_and_srt(data["narration"], data["voice"])
+
+        print("4/5 Rendering vertical video with FFmpeg...")
+        tg_notify("4/5 Rendering video with FFmpeg...")
+        build_video(imgs, AUDIO_PATH, SRT_PATH, OUTPUT_VIDEO)
+
+        print("5/5 Uploading Unlisted Short to YouTube...")
+        tg_notify("5/5 Uploading to YouTube...")
+        link = upload_to_youtube(OUTPUT_VIDEO, data)
+
+        history.append(data["title"])
+        save_history(history)
+
+        print(f"Done! Uploaded: {link}")
+        tg_notify(f"Short uploaded (Unlisted):\n{data['title']}\n{link}")
+
+    except Exception as e:
+        print(f"Short pipeline failed: {e}")
+        tg_notify(f"Short pipeline failed:\n{e}")
+        raise
 
 
 if __name__ == "__main__":
-    try:
-        notify("1/5 Generating script with Gemini...")
-        data = generate_script()
-        notify(f"Script ready [{data['niche']}]: {data['title']}")
-
-        notify("2/5 Downloading vertical AI images...")
-        imgs = download_images(data["scenes"])
-
-        notify("3/5 Generating voiceover & timed captions...")
-        asyncio.run(make_audio_and_srt(data["narration"], data["voice"]))
-        duration = get_audio_duration("voice.mp3")
-
-        notify("4/5 Mixing SFX & rendering Short with captions...")
-        mixed_audio = build_sfx_mix("voice.mp3", duration, len(imgs))
-        video = build_video(imgs, mixed_audio, "captions.srt", duration)
-
-        notify("5/5 Uploading to YouTube (Unlisted)...")
-        video_id = upload_to_youtube(video, data)
-        save_history(data["title"])
-
-        yt_url = f"https://youtube.com/shorts/{video_id}"
-        write_summary(f"""
-### Short Uploaded (Unlisted)
-| Field | Value |
-| :--- | :--- |
-| **Niche** | {data['niche']} |
-| **Title** | {data['title']} |
-| **Duration** | {duration:.1f}s |
-| **Status** | Unlisted (ready to review) |
-| **YouTube Link** | {yt_url} |
-""")
-        notify(f"Done! Unlisted Short ready to review:\n{yt_url}")
-
-    except Exception as e:
-        notify(f"Short pipeline failed: {e}")
-        raise
+    main()
