@@ -1,8 +1,0 @@
-secrets.env
-*.log
-__pycache__/
-*.pyc
-*.tmp
-*.bak
-freq_build/
-timer_build/
