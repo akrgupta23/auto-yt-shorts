@@ -246,50 +246,60 @@ Rules:
 # Step 2: Vertical AI Images (Cloudflare Workers AI - flux-1-schnell)
 # ---------------------------------------------------------------------------
 def download_images(scenes: list[dict], out_dir: Path = IMAGES_DIR) -> list[str]:
-    account_id = os.environ["CF_ACCOUNT_ID"]
-    api_token = os.environ["CF_API_TOKEN"]
-    url = (
-        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
-        "/ai/run/@cf/black-forest-labs/flux-1-schnell"
-    )
-    headers = {"Authorization": f"Bearer {api_token}"}
+    import base64
+    from urllib.parse import quote
 
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: list[str] = []
 
-    for i, scene in enumerate(scenes):
-        prompt = scene.get("image_prompt", "") if isinstance(scene, dict) else str(scene)
-        out_path = str(out_dir / f"scene_{i + 1}.jpg")
+    cf_acc = os.environ.get("CF_ACCOUNT_ID")
+    cf_tok = os.environ.get("CF_API_TOKEN")
+    pol_key = os.environ.get("POLLINATIONS_API_KEY")
 
-        last_err = None
-        for attempt in range(1, 3):
+    for i, scene in enumerate(scenes, start=1):
+        prompt = str(scene.get("image_prompt") or scene.get("visual") or scene.get("text") or "cinematic vertical scene").strip()
+        out_path = out_dir / f"scene_{i:02d}.jpg"
+        saved = False
+
+        # 1. Cloudflare Workers AI
+        if cf_acc and cf_tok and not saved:
             try:
-                resp = requests.post(
+                url = f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+                r = requests.post(
                     url,
-                    headers=headers,
-                    json={
-                        "prompt": f"{prompt}, vertical 9:16 portrait composition, cinematic lighting, ultra detailed, no text",
-                        "steps": 4,
-                    },
-                    timeout=60,
+                    headers={"Authorization": f"Bearer {cf_tok}"},
+                    json={"prompt": prompt[:500], "steps": 4},
+                    timeout=90,
                 )
-                resp.raise_for_status()
-                img_b64 = resp.json()["result"]["image"]
-                with open(out_path, "wb") as f:
-                    f.write(base64.b64decode(img_b64))
-                paths.append(out_path)
-                print(f"Downloaded image {i + 1}/{len(scenes)}")
-                last_err = None
-                break
+                if r.ok:
+                    out_path.write_bytes(base64.b64decode(r.json()["result"]["image"]))
+                    print(f"[IMG {i}] Cloudflare OK ({out_path.stat().st_size // 1024} KB)")
+                    saved = True
+                else:
+                    print(f"[IMG {i}] Cloudflare {r.status_code}: {r.text[:150]}")
             except Exception as e:
-                last_err = e
-                print(f"Cloudflare image {i + 1} attempt {attempt} failed: {e}")
-                time.sleep(3 * attempt)
+                print(f"[IMG {i}] Cloudflare failed: {e}")
 
-        if last_err is not None:
-            raise RuntimeError(f"Failed to generate image {i + 1}: {last_err}")
+        # 2. Pollinations.ai (9:16 vertical for Shorts)
+        if not saved:
+            try:
+                headers = {"Authorization": f"Bearer {pol_key}"} if pol_key else {}
+                url = f"https://gen.pollinations.ai/image/{quote(prompt[:400])}?width=720&height=1280&nologo=true"
+                r = requests.get(url, headers=headers, timeout=90)
+                if r.ok and r.headers.get("content-type", "").startswith("image/"):
+                    out_path.write_bytes(r.content)
+                    print(f"[IMG {i}] Pollinations OK ({out_path.stat().st_size // 1024} KB)")
+                    saved = True
+                else:
+                    print(f"[IMG {i}] Pollinations {r.status_code}: {r.text[:150]}")
+            except Exception as e:
+                print(f"[IMG {i}] Pollinations failed: {e}")
 
-        time.sleep(1)
+        # No blank fallback — Shorts requires a real generated image
+        if not saved:
+            raise RuntimeError(f"Scene {i}: All image providers failed (Cloudflare, Pollinations). Aborting Short.")
+
+        paths.append(str(out_path))
 
     return paths
 
